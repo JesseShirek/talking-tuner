@@ -105,7 +105,7 @@ const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,gain,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
-let sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
+let lastResumeT=0,sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
 
 // Build string pickers and reference tones
 $('strings').innerHTML='<button data-i="-1" class="on" aria-pressed="true">Auto</button>'+STR.map((s,i)=>`<button data-i="${i}" aria-pressed="false" aria-label="${s.name} string">${s.n}${i==0?'↓':i==5?'↑':''}</button>`).join('');
@@ -127,14 +127,23 @@ function setSens(){
 }
 $('sens').addEventListener('input',setSens);setSens();
 
-function speak(t,force){
-  if(!('speechSynthesis'in window)){$('live').textContent=t;return}
+// Speak, and stop listening meanwhile so the tuner doesn't hear its own voice.
+// Safari on iPhone silently drops speech that wasn't started from a tap: if speaking
+// hasn't begun within a second, listen again and let VoiceOver read the text instead.
+let cur=null;
+function announce(t){$('live').textContent='';setTimeout(()=>{$('live').textContent=t},50)}
+function speak(t){
+  lastSay=t;lastSayT=performance.now();
+  if(!('speechSynthesis'in window)){announce(t);return}
   speechSynthesis.cancel();
   const u=new SpeechSynthesisUtterance(t);u.rate=1.15;
-  u.onend=()=>{quietUntil=performance.now()+350};
-  quietUntil=performance.now()+8000;
+  let started=false;cur=u;
+  u.onstart=()=>{started=true};
+  u.onend=()=>{if(cur===u)quietUntil=performance.now()+350};
+  u.onerror=()=>{if(cur===u){quietUntil=0;if(!started)announce(t)}};
+  quietUntil=performance.now()+Math.min(6000,800+t.length*90);  // at most as long as the words could take
   speechSynthesis.speak(u);
-  lastSay=t;lastSayT=performance.now();
+  setTimeout(()=>{if(cur===u&&!started&&!speechSynthesis.speaking){quietUntil=0;announce(t)}},1000);
 }
 
 function chime(){
@@ -215,6 +224,7 @@ function loop(){
   raf=requestAnimationFrame(loop);
   const now=performance.now();
   // Don't listen while talking (with a time limit, as some browsers never clear "speaking")
+  if(ctx.state!=='running'&&now-lastResumeT>1000){lastResumeT=now;ctx.resume()}
   if(now<quietUntil||(window.speechSynthesis&&speechSynthesis.speaking&&now-lastSayT<6000)){return}
   an.getFloatTimeDomainData(buf);
   let rms=0;for(let i=0;i<buf.length;i++)rms+=buf[i]*buf[i];rms=Math.sqrt(rms/buf.length);
@@ -309,12 +319,14 @@ function setStatus(t,ok){$('status').textContent=t;$('status').classList.toggle(
 async function start(){
   $('err').textContent='';
   ensureCtx();
+  speak('Starting.');   // speaking straight from the tap lets Safari on iPhone speak from now on
   try{
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
   }catch(e){
     $('err').textContent='Microphone not available. Allow microphone access for this site in your browser settings, then press Start again.';
     return;
   }
+  ensureCtx();          // the browser may pause audio while it turns the microphone on
   const src=ctx.createMediaStreamSource(stream);
   gain=ctx.createGain();gain.gain.value=sensGain();
   an=ctx.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize);
