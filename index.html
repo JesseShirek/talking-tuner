@@ -55,7 +55,7 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 <body>
 <main>
 <h1>Talking guitar tuner</h1>
-<p class="lede">Press Start, play one string, and the tuner says the note and how many cents sharp or flat it is, for example “E, minus 3 cents”. Standard tuning: E A D G B E.</p>
+<p class="lede">Press Start, play one string, and the tuner says the note and how many cents sharp or flat it is, for example “low E, minus 3 cents”, then just “minus 1”, “in tune”. Standard tuning: E A D G B E.</p>
 
 <button id="go" aria-pressed="false">Start listening</button>
 <p id="err" role="alert"></p>
@@ -83,7 +83,7 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 <div class="row">
   <select id="voice" aria-label="How often to speak">
     <option value="normal">Speak when the reading changes</option>
-    <option value="chatty">Speak often</option>
+    <option value="chatty">Speak continuously</option>
     <option value="quiet">Only say “in tune”</option>
   </select>
   <button id="repeat">Say it again</button>
@@ -104,7 +104,8 @@ const NAMES=['C','C sharp','D','E flat','E','F','F sharp','G','A flat','A','B fl
 const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,gain,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
-let hist=[],lastSay='',lastSayT=0,quietUntil=0,stable={k:'',c:0},lastPitchT=0,wasOk=false;
+let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
+let sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
 
 // Build string pickers and reference tones
 $('strings').innerHTML='<button data-i="-1" class="on" aria-pressed="true">Auto</button>'+STR.map((s,i)=>`<button data-i="${i}" aria-pressed="false" aria-label="${s.name} string">${s.n}${i==0?'↓':i==5?'↑':''}</button>`).join('');
@@ -129,7 +130,7 @@ $('sens').addEventListener('input',setSens);setSens();
 function speak(t,force){
   if(!('speechSynthesis'in window)){$('live').textContent=t;return}
   speechSynthesis.cancel();
-  const u=new SpeechSynthesisUtterance(t);u.rate=1.05;
+  const u=new SpeechSynthesisUtterance(t);u.rate=1.15;
   u.onend=()=>{quietUntil=performance.now()+350};
   quietUntil=performance.now()+8000;
   speechSynthesis.speak(u);
@@ -159,11 +160,30 @@ function ensureCtx(){
   if(ctx.state==='suspended')ctx.resume();
 }
 
-// Pitch detection: normalized autocorrelation (McLeod pitch method) with parabolic interpolation
+// Precise frequency of the component near f (Hz): compare its phase in two overlapping
+// Blackman-windowed slices H samples apart. Returns [freq, amplitude].
+function refine(b,sr,f){
+  const n=b.length,H=n>>2,L=n-H,w=2*Math.PI*f/sr;
+  let r1=0,i1=0,r2=0,i2=0,cr=1,ci=0;const dc=Math.cos(w),ds=Math.sin(w);
+  for(let i=0;i<L;i++){
+    const p=2*Math.PI*i/(L-1),win=0.42-0.5*Math.cos(p)+0.08*Math.cos(2*p);
+    const a=b[i]*win,c=b[i+H]*win;
+    r1+=a*cr;i1-=a*ci;r2+=c*cr;i2-=c*ci;
+    const t=cr*dc-ci*ds;ci=cr*ds+ci*dc;cr=t;
+  }
+  // phase advance from slice 1 to slice 2, minus what f itself would give
+  let d=Math.atan2(i2*r1-r2*i1,r2*r1+i2*i1)-w*H;
+  d-=2*Math.PI*Math.round(d/(2*Math.PI));
+  return [f+d*sr/(2*Math.PI*H),Math.hypot(r1,i1)];
+}
+
+// Pitch detection: normalized autocorrelation (McLeod pitch method) finds the note,
+// then refine() measures the fundamental itself, which keeps the overtones of a real
+// string (slightly sharp of exact multiples) from pulling the reading sharp.
 function detect(b,sr){
   const n=b.length;
   let e=0;for(let i=0;i<n;i++)e+=b[i]*b[i];
-  if(Math.sqrt(e/n)<0.01)return -1;
+  if(Math.sqrt(e/n)<0.003)return -1;
   const minLag=Math.floor(sr/1000),maxLag=Math.min(n>>1,Math.floor(sr/65));
   const sq=new Float64Array(n+1);for(let i=0;i<n;i++)sq[i+1]=sq[i]+b[i]*b[i];
   const c=new Float32Array(maxLag+2);
@@ -171,7 +191,6 @@ function detect(b,sr){
     let s=0;for(let i=0;i<n-l;i++)s+=b[i]*b[i+l];
     const den=sq[n-l]+(sq[n]-sq[l]);c[l]=den>0?2*s/den:0;
   }
-  // Skip the lobe around lag 0, then take the highest peak of each positive region
   let l=minLag;while(l<=maxLag&&c[l]>0)l++;
   const peaks=[];let mx=0;
   while(l<=maxLag){
@@ -181,10 +200,13 @@ function detect(b,sr){
     if(pk>minLag){peaks.push(pk);mx=Math.max(mx,c[pk])}
   }
   if(!peaks.length||mx<0.5)return -1;   // not a clear, repeating tone
-  // The first peak close to the best one is the fundamental (avoids octave errors)
   const best=peaks.find(p=>c[p]>=0.9*mx);
   const a=c[best-1],bb=c[best],cc=c[best+1],den=a-2*bb+cc;
-  return sr/(best+(den?(a-cc)/(2*den):0));
+  const f0=sr/(best+(den?(a-cc)/(2*den):0));
+  // Measure the fundamental; if the mic barely picks it up, use the 2nd harmonic
+  const [f1,m1]=refine(b,sr,f0),[f2,m2]=refine(b,sr,2*f0);
+  const f=m1>=0.15*m2?f1:f2/2;
+  return Math.abs(1200*Math.log2(f/f0))<40?f:f0;
 }
 
 function median(a){const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]}
@@ -208,27 +230,47 @@ function loop(){
     }
     return;
   }
+  // After a pause (the tuner was talking), start the smoothing fresh
+  if(now-lastFrameT>250){sm=null;hist=[]}
+  lastFrameT=now;
+  // A pluck starts slightly sharp: skip its first moment. A pluck is a jump in level
+  // compared with at least 0.1 s ago (or with just before the tuner last talked).
+  let before=null;for(let i=levels.length-1;i>=0;i--)if(now-levels[i][0]>=100){before=levels[i];break}
+  levels.push([now,rms]);while(now-levels[0][0]>3000)levels.shift();
+  if(now>attackUntil&&rms>0.004&&rms>1.6*(before?before[1]:0)){attackUntil=now+150;sm=null;hist=[]}
+  if(now<attackUntil)return;
   const f=detect(buf,ctx.sampleRate);
   if(f<0||f<60||f>1000){
-    if(now-lastPitchT>1500&&hist.length){hist=[];stable={k:'',c:0};show(null)}
+    if(now-lastPitchT>300){sm=null;hist=[]}
+    if(now-lastPitchT>1500&&stable.c){stable={k:'',n:0,c:0};show(null)}
     return;
   }
   lastPitchT=now;
-  hist.push(f);if(hist.length>5)hist.shift();
-  const fm=median(hist);
-    if(target>=0){
-    const s=STR[target];ref=s.f;
+  // Smoothing: median of the last 3 readings, then follow quickly when the pitch moves
+  // and average heavily when it holds steady. Brief jumps of more than 30 cents are ignored.
+  hist.push(f);if(hist.length>3)hist.shift();
+  const fr=median(hist);
+  if(sm===null){sm=fr;smN=1}
+  else{
+    const d=Math.abs(1200*Math.log2(fr/sm));
+    if(d>30){if(++far<3)return;sm=fr;smN=1}
+    else{smN++;sm*=Math.pow(fr/sm,Math.max(1/smN,d<3?0.12:0.6))}  // plain average for the first few
+    far=0;
+  }
+  const fm=sm;
+  if(target>=0){
+    const s=STR[target],ref=s.f;
     // fold octave errors toward the chosen string
     let ff=fm;while(ff>ref*1.5)ff/=2;while(ff<ref/1.5)ff*=2;
     const cents=1200*Math.log2(ff/ref);
-    return show({f:ff,cents,short:s.n,oct:s.o,spoken:s.name},now);
+    return show({f:ff,cents,short:s.n,oct:s.o,spoken:s.name,rms},now);
   }
   const midi=69+12*Math.log2(fm/440),nm=Math.round(midi),cents=(midi-nm)*100;
   const pc=((nm%12)+12)%12,oct=Math.floor(nm/12)-1;
   let sp=NAMES[pc];
   const si=STR.findIndex(s=>Math.round(69+12*Math.log2(s.f/440))===nm);
   if(si>=0)sp=STR[si].name;
-  show({f:fm,cents,short:SHORT[pc],oct,spoken:sp},now);
+  show({f:fm,cents,short:SHORT[pc],oct,spoken:sp,rms},now);
 }
 
 function show(r,now){
@@ -239,21 +281,26 @@ function show(r,now){
   $('needle').style.left=(50+c)+'%';$('needle').classList.toggle('ok',ok);
   const n=Math.round(r.cents),a=Math.abs(n);
   setStatus(ok?'In tune':(n<0?`${n} cents — tune up ↑`:`+${n} cents — tune down ↓`),ok);
-  // Speech: only when the reading is stable for a few frames
+  // Speech: wait until the reading holds (within a cent) for a few frames
   const key=r.spoken+'|'+(ok?'ok':n<0?'lo':'hi');
-  if(stable.k===key)stable.c++;else stable={k:key,c:1};
-  if(stable.c<4)return;
-  const mode=$('voice').value;
-  const text=ok?r.spoken+', in tune':`${r.spoken}, ${n<0?'minus':'plus'} ${a} cent${a==1?'':'s'}`;
+  if(stable.k===key&&Math.abs(stable.n-n)<=1)stable.c++;else stable={k:key,n,c:1};
+  if(stable.c<(ok?8:4)||r.rms<0.008)return;   // hold "in tune" longer; don't announce a fading, unreliable note   // "in tune" must hold a little longer before it is announced
   if(ok&&!wasOk&&$('beep').checked)chime();
-  const since=now-lastSayT;
+  const mode=$('voice').value,since=now-lastSayT;
+  // Say the note when it is new; after that just the cents
+  const reading=ok?'in tune':`${n<0?'minus':'plus'} ${a}`;
+  const full=`${r.spoken}, ${ok?'in tune':reading+' cent'+(a==1?'':'s')}`;
+  const newNote=r.spoken!==spokenNote||since>8000;
   let say=false;
   if(mode==='quiet')say=ok&&!wasOk;
-  else if(key!==lastKey&&since>700)say=true;             // new note, or crossed into/out of tune
-  else if(!ok&&Math.abs(n-lastN)>=3&&since>1500)say=true; // moved by 3 cents or more
-  else if(mode==='chatty'&&since>2500)say=true;
-  else if(mode==='normal'&&!ok&&since>5000)say=true;
-  if(say){speak(text);lastKey=key;lastN=n}
+  else if(newNote||key!==lastKey)say=true;               // new note, or crossed into/out of tune
+  else if(!ok&&Math.abs(n-lastN)>=2)say=true;            // moved by 2 cents or more
+  else if(mode==='chatty')say=!ok||since>2500;           // keep talking while out of tune
+  else if(mode==='normal'&&!ok&&since>4000)say=true;     // reminder
+  if(say){
+    speak(mode==='quiet'?r.spoken+', in tune':newNote?full:reading);
+    lastFull=full;spokenNote=r.spoken;lastKey=key;lastN=n;
+  }
   wasOk=ok;
 }
 
@@ -273,7 +320,7 @@ async function start(){
   an=ctx.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize);
   src.connect(gain).connect(an);
   on=true;$('go').textContent='Stop listening';$('go').setAttribute('aria-pressed','true');
-  hist=[];lastSay='';lastKey='';wasOk=false;check=null;
+  levels=[];hist=[];sm=null;lastSay='';lastFull='';lastKey='';spokenNote='';wasOk=false;check=null;
   setStatus('Listening… play a string',false);
   speak('Listening. Play a string.');
   loop();
@@ -291,13 +338,13 @@ $('check').addEventListener('click',()=>{
   if(!on){speak('Press Start listening first.');return}
   check={t0:0,max:0};speak('Play a string now.');
 });
-$('repeat').addEventListener('click',()=>speak(lastSay||'Nothing heard yet. Play a string.'));
+$('repeat').addEventListener('click',()=>speak(lastFull||'Nothing heard yet. Play a string.'));
 $('strings').addEventListener('click',e=>{
   const b=e.target.closest('button');if(!b)return;
   target=+b.dataset.i;
   for(const x of $('strings').children){const s=x===b;x.classList.toggle('on',s);x.setAttribute('aria-pressed',s)}
   const t=target<0?'Automatic: the tuner picks the closest string.':`Tuning the ${STR[target].name} string.`;
-  $('modeinfo').textContent=t;hist=[];lastSay='';lastKey='';
+  $('modeinfo').textContent=t;hist=[];sm=null;lastSay='';lastKey='';spokenNote='';
   if(on)speak(target<0?'Automatic':STR[target].name);
 });
 $('refs').addEventListener('click',e=>{const b=e.target.closest('button');if(b)tone(STR[+b.dataset.i].f)});
