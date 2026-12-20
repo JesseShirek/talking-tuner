@@ -44,13 +44,18 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 .check input{width:24px;height:24px;accent-color:var(--acc)}
 .small{font-size:14px;color:var(--mute)}
 #err{color:#c00;font-weight:500}
+.range{width:100%;height:44px;accent-color:var(--acc)}
+.meter{height:14px;border-radius:7px;background:var(--line);overflow:hidden;position:relative}
+#lvl{height:100%;width:0;background:var(--mute)}
+#lvl.ok{background:var(--ok)}
+.meter i{position:absolute;top:0;bottom:0;left:20%;width:2px;background:var(--ink)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 </style>
 </head>
 <body>
 <main>
 <h1>Talking guitar tuner</h1>
-<p class="lede">Press Start, play one string, and the tuner says the note and whether to tune up or down. Standard tuning: E A D G B E.</p>
+<p class="lede">Press Start, play one string, and the tuner says the note and how many cents sharp or flat it is, for example “E, minus 3 cents”. Standard tuning: E A D G B E.</p>
 
 <button id="go" aria-pressed="false">Start listening</button>
 <p id="err" role="alert"></p>
@@ -68,16 +73,21 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 <div class="strings" id="strings" role="group" aria-label="Target string"></div>
 <p class="small" id="modeinfo">Automatic: the tuner picks the closest string.</p>
 
+<label for="sens">Microphone sensitivity: <span id="sensval">5</span> of 10</label>
+<input type="range" class="range" id="sens" min="1" max="10" step="1" value="5" aria-valuetext="5 of 10">
+<div class="meter" aria-hidden="true"><div id="lvl"></div><i></i></div>
+<p class="small">The bar shows how loud the microphone hears you. When you play, it should pass the black line and turn green. If it doesn't, raise the sensitivity.</p>
+<div class="row"><button id="check">Check microphone level</button></div>
+
 <label for="voice">Speaking</label>
 <div class="row">
   <select id="voice" aria-label="How often to speak">
-    <option value="normal">Speak when something changes</option>
+    <option value="normal">Speak when the reading changes</option>
     <option value="chatty">Speak often</option>
     <option value="quiet">Only say “in tune”</option>
   </select>
   <button id="repeat">Say it again</button>
 </div>
-<div class="check"><input type="checkbox" id="cents"><label for="cents" style="margin:0">Say how many cents off</label></div>
 <div class="check"><input type="checkbox" id="beep" checked><label for="beep" style="margin:0">Play a chime when in tune</label></div>
 
 <label>Reference tones</label>
@@ -93,7 +103,7 @@ const STR=[{n:'E',o:2,f:82.41,name:'low E'},{n:'A',o:2,f:110,name:'A'},{n:'D',o:
 const NAMES=['C','C sharp','D','E flat','E','F','F sharp','G','A flat','A','B flat','B'];
 const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
-let ctx,an,stream,buf,raf,on=false,target=-1;
+let ctx,an,gain,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastSayT=0,quietUntil=0,stable={k:'',c:0},lastPitchT=0,wasOk=false;
 
 // Build string pickers and reference tones
@@ -104,9 +114,17 @@ $('refs').innerHTML=STR.map((s,i)=>`<button data-i="${i}" aria-label="Play ${s.n
 // Scale ticks
 $('scale').insertAdjacentHTML('afterbegin',[-50,-25,0,25,50].map(c=>`<div class="tick" style="left:${50+c}%;height:${c?14:24}px"><span>${c>0?'+'+c:c}</span></div>`).join(''));
 
-try{const s=JSON.parse(localStorage.getItem('tuner')||'{}');if(s.voice)$('voice').value=s.voice;if('cents'in s)$('cents').checked=s.cents;if('beep'in s)$('beep').checked=s.beep}catch(e){}
-const save=()=>{try{localStorage.setItem('tuner',JSON.stringify({voice:$('voice').value,cents:$('cents').checked,beep:$('beep').checked}))}catch(e){}};
-['voice','cents','beep'].forEach(i=>$(i).addEventListener('change',save));
+try{const s=JSON.parse(localStorage.getItem('tuner')||'{}');if(s.voice)$('voice').value=s.voice;if('beep'in s)$('beep').checked=s.beep;if(s.sens)$('sens').value=s.sens}catch(e){}
+const save=()=>{try{localStorage.setItem('tuner',JSON.stringify({voice:$('voice').value,beep:$('beep').checked,sens:$('sens').value}))}catch(e){}};
+['voice','beep','sens'].forEach(i=>$(i).addEventListener('change',save));
+
+// Sensitivity 1–10 maps to a gain of 1× to about 23× (each step about 1.4×)
+const sensGain=()=>Math.pow(2,($('sens').value-1)/2);
+function setSens(){
+  const v=$('sens').value;$('sensval').textContent=v;$('sens').setAttribute('aria-valuetext',v+' of 10');
+  if(gain)gain.gain.value=sensGain();
+}
+$('sens').addEventListener('input',setSens);setSens();
 
 function speak(t,force){
   if(!('speechSynthesis'in window)){$('live').textContent=t;return}
@@ -141,29 +159,32 @@ function ensureCtx(){
   if(ctx.state==='suspended')ctx.resume();
 }
 
-// Autocorrelation pitch detection (ACF with parabolic interpolation)
+// Pitch detection: normalized autocorrelation (McLeod pitch method) with parabolic interpolation
 function detect(b,sr){
-  let n=b.length,rms=0;
-  for(let i=0;i<n;i++)rms+=b[i]*b[i];
-  rms=Math.sqrt(rms/n);
-  if(rms<0.01)return -1;
-  let r1=0,r2=n-1,th=0.2;
-  for(let i=0;i<n/2;i++)if(Math.abs(b[i])<th){r1=i;break}
-  for(let i=1;i<n/2;i++)if(Math.abs(b[n-i])<th){r2=n-i;break}
-  const x=b.slice(r1,r2),m=x.length;
-  if(m<400)return -1;
-  const minLag=Math.floor(sr/1000),maxLag=Math.min(m-1,Math.floor(sr/65));
+  const n=b.length;
+  let e=0;for(let i=0;i<n;i++)e+=b[i]*b[i];
+  if(Math.sqrt(e/n)<0.01)return -1;
+  const minLag=Math.floor(sr/1000),maxLag=Math.min(n>>1,Math.floor(sr/65));
+  const sq=new Float64Array(n+1);for(let i=0;i<n;i++)sq[i+1]=sq[i]+b[i]*b[i];
   const c=new Float32Array(maxLag+2);
-  for(let l=minLag;l<=maxLag+1;l++){let s=0;for(let i=0;i<m-l;i++)s+=x[i]*x[i+l];c[l]=s}
-  let d=minLag;while(d<maxLag&&c[d]>c[d+1])d++;
-  let best=-1,bv=-Infinity;
-  for(let l=d;l<=maxLag;l++)if(c[l]>bv){bv=c[l];best=l}
-  if(best<=0||bv<=0)return -1;
-  // Prefer the shortest lag with a near-max peak (avoid octave-down errors)
-  for(let l=d;l<best;l++)if(c[l]>c[l-1]&&c[l]>=c[l+1]&&c[l]>0.9*bv){best=l;break}
+  for(let l=minLag;l<=maxLag+1;l++){
+    let s=0;for(let i=0;i<n-l;i++)s+=b[i]*b[i+l];
+    const den=sq[n-l]+(sq[n]-sq[l]);c[l]=den>0?2*s/den:0;
+  }
+  // Skip the lobe around lag 0, then take the highest peak of each positive region
+  let l=minLag;while(l<=maxLag&&c[l]>0)l++;
+  const peaks=[];let mx=0;
+  while(l<=maxLag){
+    while(l<=maxLag&&c[l]<=0)l++;
+    let pk=-1;
+    while(l<=maxLag&&c[l]>0){if(pk<0||c[l]>c[pk])pk=l;l++}
+    if(pk>minLag){peaks.push(pk);mx=Math.max(mx,c[pk])}
+  }
+  if(!peaks.length||mx<0.5)return -1;   // not a clear, repeating tone
+  // The first peak close to the best one is the fundamental (avoids octave errors)
+  const best=peaks.find(p=>c[p]>=0.9*mx);
   const a=c[best-1],bb=c[best],cc=c[best+1],den=a-2*bb+cc;
-  const sh=den?(a-cc)/(2*den):0;
-  return sr/(best+sh);
+  return sr/(best+(den?(a-cc)/(2*den):0));
 }
 
 function median(a){const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]}
@@ -171,8 +192,22 @@ function median(a){const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]}
 function loop(){
   raf=requestAnimationFrame(loop);
   const now=performance.now();
-  if(now<quietUntil||(window.speechSynthesis&&speechSynthesis.speaking)){return}
+  // Don't listen while talking (with a time limit, as some browsers never clear "speaking")
+  if(now<quietUntil||(window.speechSynthesis&&speechSynthesis.speaking&&now-lastSayT<6000)){return}
   an.getFloatTimeDomainData(buf);
+  let rms=0;for(let i=0;i<buf.length;i++)rms+=buf[i]*buf[i];rms=Math.sqrt(rms/buf.length);
+  $('lvl').style.width=Math.min(100,Math.sqrt(rms/0.25)*100)+'%';$('lvl').classList.toggle('ok',rms>=0.01);
+  if(check){
+    if(!check.t0)check.t0=now;
+    check.max=Math.max(check.max,rms);
+    if(now-check.t0>3000){
+      const m=check.max;check=null;
+      speak(m<0.004?'I heard almost nothing. Raise the sensitivity, or move the phone closer to the guitar.':
+            m<0.01?'Too quiet to tune. Raise the sensitivity.':
+            m<0.5?'Good level.':'Very loud. You can lower the sensitivity.');
+    }
+    return;
+  }
   const f=detect(buf,ctx.sampleRate);
   if(f<0||f<60||f>1000){
     if(now-lastPitchT>1500&&hist.length){hist=[];stable={k:'',c:0};show(null)}
@@ -181,47 +216,44 @@ function loop(){
   lastPitchT=now;
   hist.push(f);if(hist.length>5)hist.shift();
   const fm=median(hist);
-  let ref,label,spoken;
-  if(target>=0){
+    if(target>=0){
     const s=STR[target];ref=s.f;
     // fold octave errors toward the chosen string
     let ff=fm;while(ff>ref*1.5)ff/=2;while(ff<ref/1.5)ff*=2;
     const cents=1200*Math.log2(ff/ref);
-    return show({f:ff,cents,short:s.n,oct:s.o,spoken:s.name+' string'},now);
+    return show({f:ff,cents,short:s.n,oct:s.o,spoken:s.name},now);
   }
   const midi=69+12*Math.log2(fm/440),nm=Math.round(midi),cents=(midi-nm)*100;
   const pc=((nm%12)+12)%12,oct=Math.floor(nm/12)-1;
   let sp=NAMES[pc];
   const si=STR.findIndex(s=>Math.round(69+12*Math.log2(s.f/440))===nm);
-  if(si>=0)sp=STR[si].name+' string';
+  if(si>=0)sp=STR[si].name;
   show({f:fm,cents,short:SHORT[pc],oct,spoken:sp},now);
 }
 
 function show(r,now){
   if(!r){$('note').firstChild.textContent='–';$('oct').textContent='';$('hz').textContent='— Hz';setStatus('Listening… play a string',false);$('needle').style.left='50%';$('needle').classList.remove('ok');wasOk=false;return}
-  const c=Math.max(-50,Math.min(50,r.cents)),ok=Math.abs(r.cents)<=5;
+  const c=Math.max(-50,Math.min(50,r.cents)),ok=Math.abs(r.cents)<=(wasOk?3.5:2);  // a little sticky, so it doesn't flicker at the edge
   $('note').firstChild.textContent=r.short;$('oct').textContent=r.oct;
   $('hz').textContent=r.f.toFixed(1)+' Hz';
   $('needle').style.left=(50+c)+'%';$('needle').classList.toggle('ok',ok);
-  const a=Math.abs(r.cents),n=Math.round(a);
-  let dir,shortDir;
-  if(ok){dir='in tune';shortDir='In tune'}
-  else if(r.cents<0){dir=a<15?'a little low, tune up slightly':'low, tune up';shortDir=a<15?'A little low ↑':'Low — tune up ↑'}
-  else{dir=a<15?'a little high, tune down slightly':'high, tune down';shortDir=a<15?'A little high ↓':'High — tune down ↓'}
-  setStatus(shortDir+(ok?'':` (${n} cents)`),ok);
+  const n=Math.round(r.cents),a=Math.abs(n);
+  setStatus(ok?'In tune':(n<0?`${n} cents — tune up ↑`:`+${n} cents — tune down ↓`),ok);
   // Speech: only when the reading is stable for a few frames
-  const bucket=ok?'ok':(r.cents<0?(a<15?'l1':'l2'):(a<15?'h1':'h2'));
-  const key=r.spoken+'|'+bucket;
+  const key=r.spoken+'|'+(ok?'ok':n<0?'lo':'hi');
   if(stable.k===key)stable.c++;else stable={k:key,c:1};
   if(stable.c<4)return;
   const mode=$('voice').value;
-  let text=r.spoken+', '+dir+($('cents').checked&&!ok?`, ${n} cents`:'');
+  const text=ok?r.spoken+', in tune':`${r.spoken}, ${n<0?'minus':'plus'} ${a} cent${a==1?'':'s'}`;
   if(ok&&!wasOk&&$('beep').checked)chime();
   const since=now-lastSayT;
-  if(mode==='quiet'){if(ok&&!wasOk)speak(r.spoken+', in tune')}
-  else if(text!==lastSay&&since>900)speak(text);
-  else if(mode==='chatty'&&since>2500)speak(text);
-  else if(mode==='normal'&&!ok&&since>6000)speak(text);
+  let say=false;
+  if(mode==='quiet')say=ok&&!wasOk;
+  else if(key!==lastKey&&since>700)say=true;             // new note, or crossed into/out of tune
+  else if(!ok&&Math.abs(n-lastN)>=3&&since>1500)say=true; // moved by 3 cents or more
+  else if(mode==='chatty'&&since>2500)say=true;
+  else if(mode==='normal'&&!ok&&since>5000)say=true;
+  if(say){speak(text);lastKey=key;lastN=n}
   wasOk=ok;
 }
 
@@ -237,10 +269,11 @@ async function start(){
     return;
   }
   const src=ctx.createMediaStreamSource(stream);
+  gain=ctx.createGain();gain.gain.value=sensGain();
   an=ctx.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize);
-  src.connect(an);
+  src.connect(gain).connect(an);
   on=true;$('go').textContent='Stop listening';$('go').setAttribute('aria-pressed','true');
-  hist=[];lastSay='';wasOk=false;
+  hist=[];lastSay='';lastKey='';wasOk=false;check=null;
   setStatus('Listening… play a string',false);
   speak('Listening. Play a string.');
   loop();
@@ -249,19 +282,23 @@ function stop(){
   on=false;cancelAnimationFrame(raf);
   stream&&stream.getTracks().forEach(t=>t.stop());
   $('go').textContent='Start listening';$('go').setAttribute('aria-pressed','false');
-  setStatus('Not listening',false);
+  setStatus('Not listening',false);$('lvl').style.width='0';check=null;
   speak('Stopped.');
 }
 
 $('go').addEventListener('click',()=>on?stop():start());
+$('check').addEventListener('click',()=>{
+  if(!on){speak('Press Start listening first.');return}
+  check={t0:0,max:0};speak('Play a string now.');
+});
 $('repeat').addEventListener('click',()=>speak(lastSay||'Nothing heard yet. Play a string.'));
 $('strings').addEventListener('click',e=>{
   const b=e.target.closest('button');if(!b)return;
   target=+b.dataset.i;
   for(const x of $('strings').children){const s=x===b;x.classList.toggle('on',s);x.setAttribute('aria-pressed',s)}
   const t=target<0?'Automatic: the tuner picks the closest string.':`Tuning the ${STR[target].name} string.`;
-  $('modeinfo').textContent=t;hist=[];lastSay='';
-  if(on)speak(target<0?'Automatic':STR[target].name+' string');
+  $('modeinfo').textContent=t;hist=[];lastSay='';lastKey='';
+  if(on)speak(target<0?'Automatic':STR[target].name);
 });
 $('refs').addEventListener('click',e=>{const b=e.target.closest('button');if(b)tone(STR[+b.dataset.i].f)});
 }
