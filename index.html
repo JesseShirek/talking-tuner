@@ -113,7 +113,8 @@ const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,src,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
-const VERSION=7;$('ver').textContent=VERSION;
+const VERSION=8;
+const spk={asked:0,started:0,ended:0,errors:0,dropped:0,lastErr:''},fixLog=[];let mutedSince=0;$('ver').textContent=VERSION;
 let proc=null,ring=new Float32Array(4096),procRms=0,useProc=false,zeroSince=0,floor=0,floorChunks=[],chunkMin=Infinity,chunkT=0,lastResumeT=0,sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
 
 // Build string pickers and reference tones
@@ -151,12 +152,13 @@ function speak(t){
   speechSynthesis.cancel();
   const u=new SpeechSynthesisUtterance(t);u.rate=1.15;
   let started=false;cur=u;
-  u.onstart=()=>{started=true};
-  u.onend=()=>{if(cur===u)quietUntil=performance.now()+350};
-  u.onerror=()=>{if(cur===u){quietUntil=0;if(!started)announce(t)}};
+  u.onstart=()=>{started=true;spk.started++};
+  u.onend=()=>{spk.ended++;if(cur===u)quietUntil=performance.now()+350};
+  u.onerror=e=>{spk.errors++;spk.lastErr=e&&e.error||'unknown';if(cur===u){quietUntil=0;if(!started)announce(t)}};
   quietUntil=performance.now()+Math.min(6000,800+t.length*90);  // at most as long as the words could take
+  spk.asked++;
   speechSynthesis.speak(u);
-  setTimeout(()=>{if(cur===u&&!started&&!speechSynthesis.speaking){quietUntil=0;announce(t)}},1000);
+  setTimeout(()=>{if(cur===u&&!started&&!speechSynthesis.speaking){spk.dropped++;quietUntil=0;announce(t)}},1000);
 }
 
 function chime(){
@@ -246,8 +248,12 @@ function loop(){
   // Digital silence for 2 seconds means the microphone isn't reaching the tuner: fix it
   if(rms===0){if(!zeroSince)zeroSince=now}else zeroSince=0;
   const tr=stream&&stream.getAudioTracks()[0];
-  if(((zeroSince&&now-zeroSince>2000)||(tr&&tr.muted))&&now-lastFixT>3000&&fixes<6){
-    lastFixT=now;fixes++;
+  if(tr&&tr.muted){if(!mutedSince)mutedSince=now}else mutedSince=0;
+  // ...but not just after talking: the phone may briefly mute the microphone while it speaks,
+  // and reconnecting the microphone can cut off speech
+  const zeroLong=zeroSince&&now-zeroSince>2000,mutedLong=mutedSince&&now-mutedSince>2000;
+  if((zeroLong||mutedLong)&&now-quietUntil>1500&&now-lastFixT>3000&&fixes<6){
+    lastFixT=now;fixes++;fixLog.push((zeroLong?'silence':'muted')+' at '+Math.round(now/1000)+'s');
     if(fixes%2)rebuildAudio();else reopenMic();
     return;
   }
@@ -408,13 +414,16 @@ function micState(){
 }
 async function start(){
   $('err').textContent='';
+  // Tell Safari the page plays and records at once, so the tuner's voice keeps playing
+  // (and isn't silenced) while the microphone is on
+  try{if(navigator.audioSession)navigator.audioSession.type='play-and-record'}catch(e){}
   ensureCtx();
   speak('Starting.');   // speaking straight from the tap lets Safari on iPhone speak from now on
   try{await openMic()}catch(e){
     $('err').textContent='Microphone not available. Allow microphone access for this site in your browser settings, then press Start again.';
     return;
   }
-  on=true;fixes=0;$('go').textContent='Stop listening';$('go').setAttribute('aria-pressed','true');
+  on=true;fixes=0;fixLog.length=0;$('go').textContent='Stop listening';$('go').setAttribute('aria-pressed','true');
   levels=[];hist=[];sm=null;lastSay='';lastFull='';lastKey='';spokenNote='';wasOk=false;check=null;
   setStatus('Listening… play a string',false);
   speak('Listening. Play a string.');
@@ -443,7 +452,9 @@ function report(c){
     'Microphone: '+(t?(t.label||'unnamed')+', '+(t.muted?'muted':t.readyState)+(t.enabled?'':', disabled'):'none'),
     'Microphone settings: '+JSON.stringify(set),
     'Loudest: '+db(c.max)+' (analyser '+db(c.an)+', processor '+db(c.proc)+'); background '+db(floor),
-    'Boost '+($('boost').checked?'on':'off')+', sensitivity '+$('sens').value+', recoveries '+fixes
+    'Speech: '+(window.speechSynthesis?`asked ${spk.asked}, started ${spk.started}, finished ${spk.ended}, errors ${spk.errors}${spk.lastErr?' ('+spk.lastErr+')':''}, dropped ${spk.dropped}; ${speechSynthesis.getVoices().length} voices`:'not available'),
+    'Audio session: '+(navigator.audioSession?navigator.audioSession.type+', '+navigator.audioSession.state:'not available'),
+    'Boost '+($('boost').checked?'on':'off')+', sensitivity '+$('sens').value+', recoveries '+fixes+(fixLog.length?' ('+fixLog.join(', ')+')':'')
   ];
   $('report').value=lines.join('\n');$('reportbox').hidden=false;
 }
