@@ -80,6 +80,11 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 <div class="check"><input type="checkbox" id="boost" aria-describedby="boostinfo"><label for="boost" style="margin:0">Microphone boost</label></div>
 <p class="small" id="boostinfo">Uses the phone’s own sound processing to make the microphone louder. Try it if the tuner can’t hear you; the microphone check turns it on by itself when it hears almost nothing.</p>
 <div class="row"><button id="check">Check microphone level</button></div>
+<div id="reportbox" hidden>
+  <label for="report">Microphone report</label>
+  <textarea id="report" readonly rows="7" style="width:100%;font:14px/1.4 ui-monospace,monospace;border-radius:12px;padding:10px;background:var(--card);color:var(--ink);border:1px solid var(--line)"></textarea>
+  <div class="row"><button id="copyreport">Copy microphone report</button></div>
+</div>
 
 <label for="voice">Speaking</label>
 <div class="row">
@@ -96,6 +101,7 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 <div class="strings" id="refs" role="group" aria-label="Play reference tone"></div>
 
 <p class="small" style="margin-top:24px">Works best in Safari or Chrome with the phone close to the guitar. Your microphone sound stays on your device; nothing is recorded or sent anywhere. The tuner ignores the microphone while it is talking, so its own voice doesn't confuse it.</p>
+<p class="small">Version <span id="ver"></span></p>
 <div id="live" class="sr" aria-live="polite"></div>
 </main>
 
@@ -107,7 +113,8 @@ const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,src,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
-let zeroSince=0,floor=0,floorChunks=[],chunkMin=Infinity,chunkT=0,lastResumeT=0,sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
+const VERSION=7;$('ver').textContent=VERSION;
+let proc=null,ring=new Float32Array(4096),procRms=0,useProc=false,zeroSince=0,floor=0,floorChunks=[],chunkMin=Infinity,chunkT=0,lastResumeT=0,sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
 
 // Build string pickers and reference tones
 $('strings').innerHTML='<button data-i="-1" class="on" aria-pressed="true">Auto</button>'+STR.map((s,i)=>`<button data-i="${i}" aria-pressed="false" aria-label="${s.name} string">${s.n}${i==0?'↓':i==5?'↑':''}</button>`).join('');
@@ -232,8 +239,10 @@ function loop(){
   // Don't listen while talking (with a time limit, as some browsers never clear "speaking")
   if(ctx.state!=='running'&&now-lastResumeT>1000){lastResumeT=now;ctx.resume()}
   if(now<quietUntil||(window.speechSynthesis&&speechSynthesis.speaking&&now-lastSayT<6000)){return}
-  an.getFloatTimeDomainData(buf);
+  if(useProc)buf.set(ring);else an.getFloatTimeDomainData(buf);
   let rms=0;for(let i=0;i<buf.length;i++)rms+=buf[i]*buf[i];rms=Math.sqrt(rms/buf.length);
+  if(check){check.an=Math.max(check.an,useProc?0:rms);check.proc=Math.max(check.proc,procRms)}
+  if(rms===0&&!useProc&&procRms>0){useProc=true;return}   // the analyser hears nothing but the other way does
   // Digital silence for 2 seconds means the microphone isn't reaching the tuner: fix it
   if(rms===0){if(!zeroSince)zeroSince=now}else zeroSince=0;
   const tr=stream&&stream.getAudioTracks()[0];
@@ -349,14 +358,32 @@ async function openMic(){
 // Feed the microphone into the analyser. The analyser also goes on to the speakers at
 // zero volume: Safari may not process audio that leads nowhere, and then reads silence.
 function connectMic(){
+  if(!ctx){
+    // A new audio context runs at the microphone's own rate: a mismatch can give silence on iPhone
+    const rate=micRate(),AC=window.AudioContext||window.webkitAudioContext;
+    try{ctx=rate?new AC({sampleRate:rate}):new AC()}catch(e){ctx=new AC()}
+  }
   ensureCtx();          // the browser may pause audio while it turns the microphone on
   if(src)src.disconnect();
   src=ctx.createMediaStreamSource(stream);
   if(!an||an.context!==ctx){
     an=ctx.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize);
-    const sink=ctx.createGain();sink.gain.value=0;an.connect(sink).connect(ctx.destination);
+    const sink=ctx.createGain();sink.gain.value=0;sink.connect(ctx.destination);
+    an.connect(sink);
+    // A second way of reading the microphone, used if the analyser receives only silence
+    proc=null;
+    if(ctx.createScriptProcessor){
+      proc=ctx.createScriptProcessor(1024,1,1);
+      proc.onaudioprocess=e=>{
+        const d=e.inputBuffer.getChannelData(0);let q=0;
+        for(let i=0;i<d.length;i++)q+=d[i]*d[i];
+        procRms=Math.sqrt(q/d.length);
+        ring.copyWithin(0,d.length);ring.set(d,ring.length-d.length);
+      };
+      proc.connect(sink);
+    }
   }
-  src.connect(an);
+  src.connect(an);if(proc)src.connect(proc);useProc=false;procRms=0;
   floorChunks=[];chunkMin=Infinity;chunkT=0;levels=[];zeroSince=0;
 }
 // On iPhone the microphone can deliver only silence: if the audio was started before the
@@ -370,6 +397,10 @@ function rebuildAudio(){
 let lastFixT=0,fixes=0;
 function reopenMic(){
   openMic().catch(()=>{stop();$('err').textContent='The microphone was turned off. Press Start listening again.'});
+}
+function micRate(){
+  const t=stream&&stream.getAudioTracks()[0];
+  try{return t&&t.getSettings&&t.getSettings().sampleRate||0}catch(e){return 0}
 }
 function micState(){
   const t=stream&&stream.getAudioTracks()[0];
@@ -402,7 +433,27 @@ document.addEventListener('click',()=>{if(ctx&&ctx.state!=='running'&&ctx.state!
 $('go').addEventListener('click',()=>on?stop():start());
 // Microphone check: report how far the playing stands out from the background noise,
 // and the raw microphone level, in decibels
+function report(c){
+  const t=stream&&stream.getAudioTracks()[0],db=x=>x>0?Math.round(20*Math.log10(x))+' dB':'silence';
+  let set={};try{set=t.getSettings()}catch(e){}
+  const lines=[
+    'Talking tuner version '+VERSION+', '+new Date().toISOString(),
+    'Device: '+navigator.userAgent,
+    'Audio: '+(ctx?ctx.state+', '+ctx.sampleRate+' Hz':'none')+(useProc?', reading via processor':', reading via analyser'),
+    'Microphone: '+(t?(t.label||'unnamed')+', '+(t.muted?'muted':t.readyState)+(t.enabled?'':', disabled'):'none'),
+    'Microphone settings: '+JSON.stringify(set),
+    'Loudest: '+db(c.max)+' (analyser '+db(c.an)+', processor '+db(c.proc)+'); background '+db(floor),
+    'Boost '+($('boost').checked?'on':'off')+', sensitivity '+$('sens').value+', recoveries '+fixes
+  ];
+  $('report').value=lines.join('\n');$('reportbox').hidden=false;
+}
+$('copyreport').addEventListener('click',async()=>{
+  const t=$('report').value;
+  try{await navigator.clipboard.writeText(t);speak('Report copied. You can paste it into a message.')}
+  catch(e){$('report').focus();$('report').select();speak('Select the report text and copy it.')}
+});
 function finishCheck(){
+  report(check);
   const m=check.max,db=x=>Math.round(20*Math.log10(Math.max(x,1e-9)));
   const stand=db(m/floor),level=m<1e-7?'The microphone is sending no sound at all.':`Microphone level minus ${-db(m)} decibels.`;
   check=null;
@@ -412,19 +463,19 @@ function finishCheck(){
       speak(`I heard almost nothing. ${level} I've turned on microphone boost. Play a string and check again.`);
       openMic().catch(()=>{});
     }else{
-      speak(`I heard almost nothing, even with boost. ${level} Details: ${micState()} I'm reconnecting the microphone now; check again in a moment.`);
+      speak(`Version ${VERSION}. I heard almost nothing, even with boost. ${level} Details: ${micState()} I'm reconnecting the microphone now; check again in a moment. A microphone report is below the check button; use Copy microphone report to share it.`);
       rebuildAudio();reopenMic();
     }
   }
   else if(stand<margin())speak(`Too quiet: your playing is only ${Math.max(0,stand)} decibels above the background noise. Raise the sensitivity, or move the phone closer. ${level}`);
-  else speak(`Good level: ${stand} decibels above the background noise.`);
+  else speak(`Good level: ${stand} decibels above the background noise.${useProc?' Using the second way of reading the microphone.':''}`);
 }
 $('boost').addEventListener('change',()=>{if(on)openMic().catch(()=>{})});
 $('check').addEventListener('click',()=>{
   if(!on){speak('Press Start listening first.');return}
   // A tap is when Safari is sure to let the audio run: rebuild it if it is stuck
   if(ctx.state!=='running'||zeroSince)rebuildAudio();
-  check={t0:0,max:0};speak('Play a string now.');
+  check={t0:0,max:0,an:0,proc:0};speak('Play a string now.');
 });
 $('repeat').addEventListener('click',()=>speak(lastFull||'Nothing heard yet. Play a string.'));
 $('strings').addEventListener('click',e=>{
