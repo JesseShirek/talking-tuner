@@ -88,6 +88,14 @@ label{display:block;font-weight:500;margin:14px 0 6px}
   <div class="row"><button id="copyreport">Copy microphone report</button></div>
 </div>
 
+<label for="out">Speak with</label>
+<div class="row">
+  <select id="out" aria-describedby="outinfo">
+    <option value="sr">VoiceOver (or another screen reader)</option>
+    <option value="tts">The tuner’s own voice</option>
+  </select>
+</div>
+<p class="small" id="outinfo">With VoiceOver, readings are spoken in your own VoiceOver voice, speed and volume. Choose the tuner’s own voice if you don’t use a screen reader.</p>
 <label for="voice">Speaking</label>
 <div class="row">
   <select id="voice" aria-label="How often to speak">
@@ -104,7 +112,7 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 
 <p class="small" style="margin-top:24px">Works best in Safari or Chrome with the phone close to the guitar. Your microphone sound stays on your device; nothing is recorded or sent anywhere. The tuner ignores the microphone while it is talking, so its own voice doesn't confuse it.</p>
 <p class="small">Version <span id="ver"></span></p>
-<div id="live" class="sr" aria-live="polite"></div>
+<div id="live" class="sr" aria-live="assertive" aria-atomic="true"></div>
 </main>
 
 <script>
@@ -115,7 +123,7 @@ const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,src,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
-const VERSION=9;
+const VERSION=10;
 const IPHONE=/iPhone|iPod/.test(navigator.userAgent);
 if(!localStorage.getItem('tuner')||!('turns'in JSON.parse(localStorage.getItem('tuner')||'{}')))$('turns').checked=IPHONE;
 let clar=0,toneUntil=0,opening=false,readyAt=0;
@@ -130,9 +138,9 @@ $('refs').innerHTML=STR.map((s,i)=>`<button data-i="${i}" aria-label="Play ${s.n
 // Scale ticks
 $('scale').insertAdjacentHTML('afterbegin',[-50,-25,0,25,50].map(c=>`<div class="tick" style="left:${50+c}%;height:${c?14:24}px"><span>${c>0?'+'+c:c}</span></div>`).join(''));
 
-try{const s=JSON.parse(localStorage.getItem('tuner')||'{}');if(s.voice)$('voice').value=s.voice;if('beep'in s)$('beep').checked=s.beep;if(s.sens)$('sens').value=s.sens;if(s.boost)$('boost').checked=true;if('turns'in s)$('turns').checked=s.turns}catch(e){}
-const save=()=>{try{localStorage.setItem('tuner',JSON.stringify({voice:$('voice').value,beep:$('beep').checked,sens:$('sens').value,boost:$('boost').checked,turns:$('turns').checked}))}catch(e){}};
-['voice','beep','sens','boost','turns'].forEach(i=>$(i).addEventListener('change',save));
+try{const s=JSON.parse(localStorage.getItem('tuner')||'{}');if(s.voice)$('voice').value=s.voice;if('beep'in s)$('beep').checked=s.beep;if(s.sens)$('sens').value=s.sens;if(s.boost)$('boost').checked=true;if('turns'in s)$('turns').checked=s.turns;$('out').value=s.out||(IPHONE?'sr':'tts')}catch(e){}
+const save=()=>{try{localStorage.setItem('tuner',JSON.stringify({voice:$('voice').value,beep:$('beep').checked,sens:$('sens').value,boost:$('boost').checked,turns:$('turns').checked,out:$('out').value}))}catch(e){}};
+['voice','beep','sens','boost','turns','out'].forEach(i=>$(i).addEventListener('change',save));
 
 // Sound counts as playing when it is this many decibels above the room's background
 // noise: 20 dB at sensitivity 1, down to 2 dB at 10. This works however quiet or loud
@@ -163,7 +171,21 @@ function pauseMic(){
 }
 let cur=null;
 function announce(t){$('live').textContent='';setTimeout(()=>{$('live').textContent=t},50)}
+// Speaking through VoiceOver: put the words in the live region, which VoiceOver reads out
+// in the person's own voice, speed and volume. The tuner can't tell when VoiceOver has
+// finished, so it ignores the microphone for about as long as the words take.
+const viaSR=()=>$('out').value==='sr';
 function speak(t){
+  if(viaSR()){
+    lastSay=t;lastSayT=performance.now();spk.asked++;spk.sr=(spk.sr||0)+1;
+    if(window.speechSynthesis)speechSynthesis.cancel();
+    announce(t);
+    quietUntil=performance.now()+400+t.length*60;
+    return;
+  }
+  speakTTS(t);
+}
+function speakTTS(t){
   lastSay=t;lastSayT=performance.now();
   if(!('speechSynthesis'in window)){announce(t);return}
   speechSynthesis.cancel();
@@ -297,7 +319,7 @@ function loop(){
   if(f>0&&clar<0.8)f=-1;   // too unclear to trust (for example a fading note): treat as background
   // Background noise: the quietest moment without a clear note in the last 15 seconds
   if(!chunkT)chunkT=now;
-  if(f<0)chunkMin=Math.min(chunkMin,rms);
+  if(f<0&&rms>0)chunkMin=Math.min(chunkMin,rms);   // pure silence is no sign of the background
   if(now-chunkT>=250){if(chunkMin<Infinity)floorChunks.push(chunkMin);if(floorChunks.length>60)floorChunks.shift();chunkMin=Infinity;chunkT=now}
   const fl=Math.min(chunkMin,...floorChunks);
   floor=fl<Infinity?Math.max(1e-7,fl):1e-6;
@@ -464,7 +486,7 @@ async function start(){
     return;
   }
   setSession('auto');
-  speak('Starting.');   // speaking straight from the tap lets Safari on iPhone speak from now on
+  if(!viaSR())speak('Starting.');   // speaking straight from the tap lets Safari on iPhone speak from now on
   try{await openMic()}catch(e){$('err').textContent=MIC_ERR;return}
   on=true;startedUI();
   speak('Listening. Play a string.');
@@ -497,6 +519,7 @@ function report(c){
     'Microphone: '+(t?(t.label||'unnamed')+', '+(t.muted?'muted':t.readyState)+(t.enabled?'':', disabled'):'none'),
     'Microphone settings: '+JSON.stringify(set),
     'Loudest: '+db(c.max)+' (analyser '+db(c.an)+', processor '+db(c.proc)+'); background '+db(floor),
+    'Speak with: '+(viaSR()?'screen reader':'own voice')+(spk.sr?', '+spk.sr+' sent to the screen reader':''),
     'Speech: '+(window.speechSynthesis?`asked ${spk.asked}, started ${spk.started}, finished ${spk.ended}, errors ${spk.errors}${spk.lastErr?' ('+spk.lastErr+')':''}, dropped ${spk.dropped}; ${speechSynthesis.getVoices().length} voices`:'not available'),
     'Audio session: '+(navigator.audioSession?navigator.audioSession.type+', '+navigator.audioSession.state:'not available'),
     'Taking turns '+(turns()?'on':'off')+', boost '+($('boost').checked?'on':'off')+', sensitivity '+$('sens').value+', recoveries '+fixes+(fixLog.length?' ('+fixLog.join(', ')+')':'')
