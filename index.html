@@ -112,7 +112,7 @@ label{display:block;font-weight:500;margin:14px 0 6px}
 
 <p class="small" style="margin-top:24px">Works best in Safari or Chrome with the phone close to the guitar. Your microphone sound stays on your device; nothing is recorded or sent anywhere. The tuner ignores the microphone while it is talking, so its own voice doesn't confuse it.</p>
 <p class="small">Version <span id="ver"></span></p>
-<div id="live" class="sr" aria-live="assertive" aria-atomic="true"></div>
+<div id="live" class="sr"></div>
 </main>
 
 <script>
@@ -123,7 +123,7 @@ const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,src,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
-const VERSION=10;
+const VERSION=11;
 const IPHONE=/iPhone|iPod/.test(navigator.userAgent);
 if(!localStorage.getItem('tuner')||!('turns'in JSON.parse(localStorage.getItem('tuner')||'{}')))$('turns').checked=IPHONE;
 let clar=0,toneUntil=0,opening=false,readyAt=0;
@@ -170,7 +170,13 @@ function pauseMic(){
   return true;
 }
 let cur=null;
-function announce(t){$('live').textContent='';setTimeout(()=>{$('live').textContent=t},50)}
+// Announce to VoiceOver: add a new alert each time. VoiceOver on iPhone reads a newly added
+// alert straight away, more reliably than a change to an existing live region.
+function announce(t){
+  const el=document.createElement('div');el.setAttribute('role','alert');el.textContent=t;
+  $('live').appendChild(el);
+  setTimeout(()=>el.remove(),5000);
+}
 // Speaking through VoiceOver: put the words in the live region, which VoiceOver reads out
 // in the person's own voice, speed and volume. The tuner can't tell when VoiceOver has
 // finished, so it ignores the microphone for about as long as the words take.
