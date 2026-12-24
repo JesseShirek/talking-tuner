@@ -107,7 +107,7 @@ const SHORT=['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
 const $=id=>document.getElementById(id);
 let ctx,an,src,stream,buf,raf,on=false,target=-1,check=null,lastKey='',lastN=0;
 let hist=[],lastSay='',lastFull='',lastSayT=0,quietUntil=0,stable={k:'',n:0,c:0},lastPitchT=0,wasOk=false;
-let floor=0,floorChunks=[],chunkMin=Infinity,chunkT=0,lastResumeT=0,sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
+let zeroSince=0,floor=0,floorChunks=[],chunkMin=Infinity,chunkT=0,lastResumeT=0,sm=null,smN=0,far=0,lastFrameT=0,attackUntil=0,levels=[],spokenNote='';
 
 // Build string pickers and reference tones
 $('strings').innerHTML='<button data-i="-1" class="on" aria-pressed="true">Auto</button>'+STR.map((s,i)=>`<button data-i="${i}" aria-pressed="false" aria-label="${s.name} string">${s.n}${i==0?'↓':i==5?'↑':''}</button>`).join('');
@@ -172,7 +172,7 @@ function tone(f){
 
 function ensureCtx(){
   if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();
-  if(ctx.state==='suspended')ctx.resume();
+  if(ctx.state!=='running')ctx.resume();   // Safari may also say "interrupted"
 }
 
 // Precise frequency of the component near f (Hz): compare its phase in two overlapping
@@ -234,6 +234,14 @@ function loop(){
   if(now<quietUntil||(window.speechSynthesis&&speechSynthesis.speaking&&now-lastSayT<6000)){return}
   an.getFloatTimeDomainData(buf);
   let rms=0;for(let i=0;i<buf.length;i++)rms+=buf[i]*buf[i];rms=Math.sqrt(rms/buf.length);
+  // Digital silence for 2 seconds means the microphone isn't reaching the tuner: fix it
+  if(rms===0){if(!zeroSince)zeroSince=now}else zeroSince=0;
+  const tr=stream&&stream.getAudioTracks()[0];
+  if(((zeroSince&&now-zeroSince>2000)||(tr&&tr.muted))&&now-lastFixT>3000&&fixes<6){
+    lastFixT=now;fixes++;
+    if(fixes%2)rebuildAudio();else reopenMic();
+    return;
+  }
   let f=detect(buf,ctx.sampleRate,1e-7);
   // Background noise: the quietest moment without a clear note in the last 15 seconds
   if(!chunkT)chunkT=now;
@@ -335,13 +343,37 @@ async function openMic(){
   const s=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:b,autoGainControl:b,noiseSuppression:false}});
   if(stream)stream.getTracks().forEach(t=>t.stop());
   stream=s;
+  connectMic();
+  stream.getAudioTracks()[0].addEventListener('ended',()=>{if(on&&stream===s)reopenMic()});
+}
+// Feed the microphone into the analyser. The analyser also goes on to the speakers at
+// zero volume: Safari may not process audio that leads nowhere, and then reads silence.
+function connectMic(){
   ensureCtx();          // the browser may pause audio while it turns the microphone on
   if(src)src.disconnect();
   src=ctx.createMediaStreamSource(stream);
-  if(!an){an=ctx.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize)}
+  if(!an||an.context!==ctx){
+    an=ctx.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize);
+    const sink=ctx.createGain();sink.gain.value=0;an.connect(sink).connect(ctx.destination);
+  }
   src.connect(an);
-  floorChunks=[];chunkMin=Infinity;chunkT=0;levels=[];
-  stream.getAudioTracks()[0].addEventListener('ended',()=>{if(on&&stream===s){stop();$('err').textContent='The microphone was turned off. Press Start listening again.'}});
+  floorChunks=[];chunkMin=Infinity;chunkT=0;levels=[];zeroSince=0;
+}
+// On iPhone the microphone can deliver only silence: if the audio was started before the
+// microphone, or if the phone muted the microphone (for example while speaking). Recover
+// by building the audio again around the open microphone, or by opening it again.
+function rebuildAudio(){
+  try{ctx&&ctx.close()}catch(e){}
+  ctx=null;an=null;src=null;
+  connectMic();
+}
+let lastFixT=0,fixes=0;
+function reopenMic(){
+  openMic().catch(()=>{stop();$('err').textContent='The microphone was turned off. Press Start listening again.'});
+}
+function micState(){
+  const t=stream&&stream.getAudioTracks()[0];
+  return `Audio ${ctx?ctx.state:'off'}, ${ctx?ctx.sampleRate:0} hertz; microphone ${!t?'off':t.muted?'muted':t.readyState}${zeroSince?', sending only zeros':''}.`;
 }
 async function start(){
   $('err').textContent='';
@@ -351,7 +383,7 @@ async function start(){
     $('err').textContent='Microphone not available. Allow microphone access for this site in your browser settings, then press Start again.';
     return;
   }
-  on=true;$('go').textContent='Stop listening';$('go').setAttribute('aria-pressed','true');
+  on=true;fixes=0;$('go').textContent='Stop listening';$('go').setAttribute('aria-pressed','true');
   levels=[];hist=[];sm=null;lastSay='';lastFull='';lastKey='';spokenNote='';wasOk=false;check=null;
   setStatus('Listening… play a string',false);
   speak('Listening. Play a string.');
@@ -366,6 +398,7 @@ function stop(){
   speak('Stopped.');
 }
 
+document.addEventListener('click',()=>{if(ctx&&ctx.state!=='running'&&ctx.state!=='closed')ctx.resume()},true);
 $('go').addEventListener('click',()=>on?stop():start());
 // Microphone check: report how far the playing stands out from the background noise,
 // and the raw microphone level, in decibels
@@ -378,7 +411,10 @@ function finishCheck(){
       $('boost').checked=true;save();
       speak(`I heard almost nothing. ${level} I've turned on microphone boost. Play a string and check again.`);
       openMic().catch(()=>{});
-    }else speak(`I heard almost nothing, even with boost. ${level} Check that nothing is covering the microphone, and that this site may use it.`);
+    }else{
+      speak(`I heard almost nothing, even with boost. ${level} Details: ${micState()} I'm reconnecting the microphone now; check again in a moment.`);
+      rebuildAudio();reopenMic();
+    }
   }
   else if(stand<margin())speak(`Too quiet: your playing is only ${Math.max(0,stand)} decibels above the background noise. Raise the sensitivity, or move the phone closer. ${level}`);
   else speak(`Good level: ${stand} decibels above the background noise.`);
@@ -386,6 +422,8 @@ function finishCheck(){
 $('boost').addEventListener('change',()=>{if(on)openMic().catch(()=>{})});
 $('check').addEventListener('click',()=>{
   if(!on){speak('Press Start listening first.');return}
+  // A tap is when Safari is sure to let the audio run: rebuild it if it is stuck
+  if(ctx.state!=='running'||zeroSince)rebuildAudio();
   check={t0:0,max:0};speak('Play a string now.');
 });
 $('repeat').addEventListener('click',()=>speak(lastFull||'Nothing heard yet. Play a string.'));
